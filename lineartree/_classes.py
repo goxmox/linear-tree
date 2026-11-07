@@ -8,7 +8,7 @@ from copy import deepcopy
 from joblib import Parallel, effective_n_jobs  # , delayed
 from scipy.special import factorial
 
-from sklearn.dummy import DummyClassifier
+from sklearn.dummy import DummyClassifier, DummyRegressor
 from sklearn.tree import DecisionTreeRegressor
 from sklearn.ensemble import RandomForestRegressor
 
@@ -117,8 +117,8 @@ def _parallel_binning_fit(split_feat, _self,
             left = ~mask
             right = mask
 
-            model_left = deepcopy(_self.base_estimator)
-            model_right = deepcopy(_self.base_estimator)
+            model_left = deepcopy(_self._split_estimator)
+            model_right = deepcopy(_self._split_estimator)
 
             if hasattr(_self, 'classes_'):
                 largs_left['classes'] = np.unique(y[left])
@@ -400,7 +400,13 @@ class _LinearTree(BaseEstimator):
         Z = self._polynomial.transform(X - bounds.mean(axis=0))
 
         largs = {'classes': None}
-        model = deepcopy(self.base_estimator)
+        #model = deepcopy(self.base_estimator)
+        self._split_estimator = (
+            DummyRegressor(strategy="mean")
+            if getattr(self, "cart_splits", False)
+            else self.base_estimator
+        )
+        model = deepcopy(self._split_estimator)
         if weights is None or not support_sample_weight:
             model.fit(Z, y)
         else:
@@ -435,17 +441,32 @@ class _LinearTree(BaseEstimator):
                 split_t, split_col, left_node, right_node = self._split(
                     X[mask], Z[mask], masked_derivative_basis, y[mask],
                     support_sample_weight,
-                    loss=loss, beta_parent=np.ravel(self._nodes[queue[-1]].model.coef_), bounds=bounds,
+                    loss=loss, beta_parent=None, bounds=bounds,
                 )
             else:
                 split_t, split_col, left_node, right_node = self._split(
                     X[mask], Z[mask], masked_derivative_basis, y[mask],
                     support_sample_weight, weights[mask],
-                    loss=loss, beta_parent=np.ravel(self._nodes[queue[-1]].model.coef_), bounds=bounds,
+                    loss=loss, beta_parent=None, bounds=bounds,
                 )
 
             # no utility in splitting
             if split_col is None or len(queue[-1]) >= self.max_depth:
+                if getattr(self, "cart_splits", False):
+                    node = self._nodes[queue[-1]]
+
+                    Z_leaf = self._polynomial.transform(
+                        X[mask] - bounds.mean(axis=0)
+                    )
+
+                    node.model = deepcopy(self.base_estimator)
+
+                    if weights is None:
+                        node.model.fit(Z_leaf, y[mask])
+                    else:
+                        node.model.fit(
+                            Z_leaf, y[mask], sample_weight=weights[mask]
+                        )
                 self._leaves[queue[-1]] = self._nodes[queue[-1]]
                 del self._nodes[queue[-1]]
                 queue.pop()

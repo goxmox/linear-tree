@@ -136,6 +136,7 @@ class LinearTreeRegressor(_LinearTree, RegressorMixin):
                  derivative_weights: List[float] = [0.0, 0.0],
                  max_features="sqrt",
                  random_state=None,
+                 cart_splits=False,
     ):
 
         self.base_estimator = base_estimator
@@ -156,6 +157,7 @@ class LinearTreeRegressor(_LinearTree, RegressorMixin):
         self.max_features = max_features
         self.random_state = random_state
         self.derivative_weights = derivative_weights
+        self.cart_splits = cart_splits
 
     def _derivative_transform(self, X, alpha):
         powers = self._polynomial.powers_
