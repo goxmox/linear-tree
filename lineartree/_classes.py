@@ -133,6 +133,18 @@ def _parallel_binning_fit(split_feat, _self,
             left_bounds[1, col] = q
             right_bounds[0, col] = q
 
+            cap = getattr(_self, "max_aspect_ratio", None)
+
+            if cap is not None:
+                widths = np.stack((
+                    left_bounds[1] - left_bounds[0],
+                    right_bounds[1] - right_bounds[0],
+                ))
+                h_min = widths.min(axis=1)
+
+                if np.any(h_min <= 0) or np.any(widths.max(axis=1) > cap * h_min):
+                    continue
+
             Z_left = _self._polynomial.transform(
                 X[left] - left_bounds.mean(axis=0)
             )
@@ -318,7 +330,10 @@ class _LinearTree(BaseEstimator):
         probabilities = np.linspace(0, 1, self.max_bins)[1:-1]
 
         bins = {
-            col: np.unique(np.quantile(X[:, col], probabilities))
+            col: np.unique(np.r_[
+                               np.quantile(X[:, col], probabilities),
+                               bounds[:, col].mean(),
+                           ])
             for col in node_features
         }
 

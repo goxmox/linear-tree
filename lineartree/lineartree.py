@@ -137,6 +137,7 @@ class LinearTreeRegressor(_LinearTree, RegressorMixin):
                  max_features="sqrt",
                  random_state=None,
                  cart_splits=False,
+                 max_aspect_ratio=None,
     ):
 
         self.base_estimator = base_estimator
@@ -158,6 +159,7 @@ class LinearTreeRegressor(_LinearTree, RegressorMixin):
         self.random_state = random_state
         self.derivative_weights = derivative_weights
         self.cart_splits = cart_splits
+        self.max_aspect_ratio = max_aspect_ratio
 
     def _derivative_transform(self, X, alpha):
         powers = self._polynomial.powers_
@@ -212,6 +214,9 @@ class LinearTreeRegressor(_LinearTree, RegressorMixin):
         if self.criterion not in reg_criterions:
             raise ValueError("Regression tasks support only criterion in {}, "
                              "got '{}'.".format(reg_criterions, self.criterion))
+
+        if self.max_aspect_ratio is not None and self.max_aspect_ratio < 2:
+            raise ValueError("max_aspect_ratio must be at least 2 or None.")
 
         # Convert data (X is required to be 2d and indexable)
         X, y = self._validate_data(
