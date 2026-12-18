@@ -336,6 +336,10 @@ class _LinearTree(BaseEstimator):
                            ])
             for col in node_features
         }
+        if getattr(self, "cart_splits", False):
+            return self._split_cart(
+                X, y, weights, node_features, bins, loss, bounds
+            )
 
         # Parallel loops
         n_jobs, split_feat = _partition_columns(node_features, self.n_jobs)
@@ -377,6 +381,109 @@ class _LinearTree(BaseEstimator):
 
         return split_t, split_col, left_node, right_node
 
+    def _split_cart(self, X, y, weights, features, bins, loss, bounds):
+        if self.criterion != "mse":
+            raise ValueError("cart_splits=True requires criterion='mse'.")
+
+        no_split = (None, None, None, None)
+        n = len(y)
+        if n < max(self._min_samples_split, 2 * self._min_samples_leaf):
+            return no_split
+
+        w = np.ones(n) if weights is None else weights
+        total_weight = w.sum()
+
+        # Center responses to improve numerical stability.
+        r = np.asarray(y, dtype=np.float64).reshape(n, -1)
+        r = r - np.average(r, axis=0, weights=w)
+
+        cap = getattr(self, "max_aspect_ratio", None)
+        best_gain, split_col = self.min_score_gain, None
+
+        for col in features:
+            order = np.argsort(X[:, col])
+            q = bins[col]
+            k = np.searchsorted(X[order, col], q, side="right")
+
+            valid = (
+                (k >= self._min_samples_leaf)
+                & (n - k >= self._min_samples_leaf)
+            )
+
+            # Enforce the aspect-ratio cap for both children.
+            if cap is not None:
+                for width in (q - bounds[0, col], bounds[1, col] - q):
+                    widths = np.tile(bounds[1] - bounds[0], (len(q), 1))
+                    widths[:, col] = width
+                    shortest = widths.min(axis=1)
+                    valid &= (
+                        (shortest > 0)
+                        & (widths.max(axis=1) <= cap * shortest)
+                    )
+
+            q, k = q[valid], k[valid]
+            if len(q) == 0:
+                continue
+
+            # Columns contain weights and weighted centered responses.
+            stats = np.column_stack((w[order], w[order, None] * r[order]))
+            left = np.cumsum(stats, axis=0)[k - 1]
+            right = np.cumsum(stats[::-1], axis=0)[n - k - 1]
+
+            valid = (left[:, 0] > 0) & (right[:, 0] > 0)
+            q, left, right = q[valid], left[valid], right[valid]
+            if len(q) == 0:
+                continue
+
+            wl, wr = left[:, 0], right[:, 0]
+            difference = (
+                left[:, 1:] / wl[:, None]
+                - right[:, 1:] / wr[:, None]
+            )
+            gains = (
+                (wl / total_weight)
+                * (wr / total_weight)
+                * np.mean(difference**2, axis=1)
+            )
+
+            j = np.argmax(gains)
+            if gains[j] > best_gain:
+                best_gain, split_col, split_t = gains[j], col, q[j]
+
+        if split_col is None:
+            return no_split
+
+        # Create models only for the two winning children.
+        left_mask = X[:, split_col] <= split_t
+        children = []
+
+        for side, mask in enumerate((left_mask, ~left_mask)):
+            child_bounds = bounds.copy()
+            child_bounds[1 - side, split_col] = split_t
+
+            xc, yc = X[mask], y[mask]
+            wc = None if weights is None else weights[mask]
+            model = DummyRegressor(strategy="mean").fit(
+                xc, yc, sample_weight=wc
+            )
+
+            child_loss = mse(model, xc, yc, weights=wc)
+            mass = len(yc) if wc is None else wc.sum()
+
+            children.append((
+                model,
+                child_loss,
+                child_loss * mass / total_weight,
+                len(yc),
+                None,
+                child_bounds,
+            ))
+
+        if loss - children[0][2] - children[1][2] <= self.min_score_gain:
+            return no_split
+
+        return split_t, split_col, children[0], children[1]
+
     def _grow(self, X, Z, derivative_basis, y, weights=None):
         """Grow and prune a Linear Tree from the training set (X, y).
 
@@ -412,7 +519,11 @@ class _LinearTree(BaseEstimator):
 
         # initialize first fit
         bounds = np.stack([np.zeros(self.n_features_in_), np.ones(self.n_features_in_)])
-        Z = self._polynomial.transform(X - bounds.mean(axis=0))
+        Z = (
+            X
+            if getattr(self, "cart_splits", False)
+            else self._polynomial.transform(X - bounds.mean(axis=0))
+        )
 
         largs = {'classes': None}
         #model = deepcopy(self.base_estimator)
@@ -452,7 +563,12 @@ class _LinearTree(BaseEstimator):
             masked_derivative_basis = {key: D[mask] for key, D in derivative_basis.items()}
             bounds = self._nodes[queue[-1]].bounds
 
-            if weights is None:
+            if (
+                    getattr(self, "cart_splits", False)
+                    and len(queue[-1]) >= self.max_depth
+            ):
+                split_col = None
+            elif weights is None:
                 split_t, split_col, left_node, right_node = self._split(
                     X[mask], Z[mask], masked_derivative_basis, y[mask],
                     support_sample_weight,
