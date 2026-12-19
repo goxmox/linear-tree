@@ -3,7 +3,8 @@ from typing import Iterable, List
 import numpy as np
 
 from sklearn.base import ClassifierMixin, RegressorMixin, BaseEstimator, clone
-from sklearn.utils.validation import check_is_fitted, _check_sample_weight
+from sklearn.linear_model import Ridge
+from sklearn.utils.validation import check_is_fitted, _check_sample_weight, check_X_y, check_array
 
 from ._classes import _predict_branch
 from ._classes import _LinearTree, _LinearBoosting, _LinearForest
@@ -12,6 +13,9 @@ from scipy.special import factorial
 from sklearn.preprocessing import PolynomialFeatures
 
 from joblib import Parallel, delayed
+
+from math import ceil
+
 
 
 class LinearTreeRegressor(_LinearTree, RegressorMixin):
@@ -1676,22 +1680,19 @@ class LinearForestClassifier(_LinearForest, ClassifierMixin):
         return np.log(self.predict_proba(X))
 
 
-def _fit_sobolev_tree(
-    estimator,
-    X,
-    y,
-    sample_weight,
-    n_samples,
-    seed,
-):
-    rows = np.random.default_rng(seed).choice(len(X), size=n_samples, replace=False)
+def _fit_sobolev_tree(estimator, X, y, sample_weight, n_samples, seed):
+    rows = np.random.default_rng(seed).choice(
+        len(X), size=n_samples, replace=False
+    )
 
-    tree = clone(estimator).set_params(random_state=int(seed), n_jobs=1)
+    tree = clone(estimator).set_params(random_state=seed)
+
+    if hasattr(tree, "n_jobs"):
+        tree.set_params(n_jobs=1)
 
     weights = None if sample_weight is None else sample_weight[rows]
 
     return tree.fit(X[rows], y[rows], sample_weight=weights), rows
-
 
 class SobolevForestRegressor(RegressorMixin, BaseEstimator):
 
@@ -1757,3 +1758,260 @@ class SobolevForestRegressor(RegressorMixin, BaseEstimator):
 
         prediction /= len(self.estimators_)
         return prediction
+
+class LocalSparseTreeRegressor(RegressorMixin, BaseEstimator):
+
+    def __init__(self, *, local_degree=2, variant="A",
+                 statistic="mean", threshold=0.2,
+                 ridge=1.0, max_aspect_ratio=4,
+                 coarse_size=0.30, min_samples_leaf=0.025,
+                 max_bins=25, max_features=None,
+                 bounds=(-1., 1.), random_state=None):
+
+        self.local_degree = local_degree
+        self.variant = variant
+        self.statistic = statistic
+        self.threshold = threshold
+        self.ridge = ridge
+        self.max_aspect_ratio = max_aspect_ratio
+        self.coarse_size = coarse_size
+        self.min_samples_leaf = min_samples_leaf
+        self.max_bins = max_bins
+        self.max_features = max_features
+        self.bounds = bounds
+        self.random_state = random_state
+
+    def _basis(self, d, m):
+        if (d, m) not in self._bases:
+            poly = PolynomialFeatures(m).fit(np.zeros((1, d)))
+            powers = poly.powers_.T
+
+            j, k = np.nonzero(powers)
+
+            self._bases[d, m] = (
+                poly,
+                k.reshape(d, -1),
+                powers[j, k].reshape(d, -1)
+            )
+
+        return self._bases[d, m]
+
+    def _fit_cell(self, x, y, w, box, screen=False):
+        d = x.shape[1]
+        c = box.mean(0)
+        r = (box[1] - box[0]) / 2
+
+        if not d or self.local_degree == 0:
+            beta = np.array([np.average(y, weights=w)])
+            return (c, r, beta), np.zeros(d)
+
+        poly, idx, power = self._basis(d, self.local_degree)
+
+        Z = poly.transform((x - c) / r)
+
+        solver = "svd" if self.ridge == 0 else "auto"
+
+        model = Ridge(alpha=self.ridge, solver=solver).fit(
+            Z[:, 1:], y, sample_weight=w
+        )
+
+        beta = np.r_[model.intercept_, model.coef_]
+
+        score = None
+
+        if screen:
+            D = beta[idx] * power / r[:, None]
+            G = Z[:, :D.shape[1]] @ D.T
+
+            if self.statistic == "mean_square":
+                G **= 2
+
+            score = np.average(G, axis=0, weights=w)
+
+        return (c, r, beta), score
+
+    def fit(self, X, y, sample_weight=None):
+        X, y = check_X_y(X, y, dtype=float, y_numeric=True)
+        w = _check_sample_weight(sample_weight, X)
+        n, p = X.shape
+
+        n1, n2 = (
+            ceil(n * v) if 0 < v < 1 else v
+            for v in (self.coarse_size, self.min_samples_leaf)
+        )
+
+        lo, hi = self.bounds
+
+        if (self.variant not in ("A", "B")
+                or self.statistic not in ("mean", "mean_square")):
+            raise ValueError("Invalid variant or screening statistic.")
+
+        if not 1 <= n2 <= n1 <= n or self.local_degree < 0:
+            raise ValueError("Require 1 <= N2 <= N1 <= n and degree >= 0.")
+
+        if lo >= hi or X.min() < lo or X.max() > hi:
+            raise ValueError("Training data must lie inside bounds.")
+
+        if min(self.threshold, self.ridge, w.min()) < 0 or w.sum() == 0:
+            raise ValueError("Invalid threshold, ridge or weights.")
+
+        if self.max_aspect_ratio is not None and self.max_aspect_ratio < 2:
+            raise ValueError("Use an aspect ratio >= 2 or None.")
+
+        if self.max_bins < 2 or (
+            self.max_features is not None and self.max_features < 1
+        ):
+            raise ValueError("Invalid bin or feature count.")
+
+        self.n_features_in_ = p
+        self.leaves_, self.screens_, self._bases = {}, {}, {}
+
+        rng = np.random.default_rng(self.random_state)
+        probs = np.linspace(0, 1, self.max_bins)[1:-1]
+
+        root = np.repeat(
+            np.array(self.bounds, dtype=float)[:, None], p, axis=1
+        )
+
+        screen_fine = self.variant == "B"
+
+        # Path, observation indices, active coordinates, bounds, stage
+        stack = [((), np.arange(n), np.arange(p), root, False)]
+
+        while stack:
+            path, rows, S, box, fine = stack.pop()
+
+            x = X[np.ix_(rows, S)]
+            y0, w0 = y[rows], w[rows]
+            fit = None
+
+            # Screening
+            if fine == screen_fine:
+                fit, score = self._fit_cell(
+                    x, y0, w0, box, screen=True
+                )
+
+                self.screens_[path] = S, score
+                keep = np.abs(score) >= self.threshold
+
+                if not keep.all():
+                    S = S[keep]
+                    x = x[:, keep]
+                    box = box[:, keep]
+                    fit = None
+
+            # CART
+            j = None
+
+            if S.size and len(rows) >= 2 * n2:
+                features = np.arange(S.size)
+
+                if self.max_features is not None and self.max_features < S.size:
+                    features = rng.choice(
+                        S.size, self.max_features, replace=False
+                    )
+
+                bins = {}
+
+                for k in features:
+                    q = np.unique(np.r_[
+                        np.quantile(x[:, k], probs),
+                        box[:, k].mean()
+                    ])
+
+                    bins[k] = q[(box[0, k] < q) & (q < box[1, k])]
+
+                t, j, _ = _LinearTree._cart_cut(
+                    x, y0, w0, features, bins, box,
+                    n2, self.max_aspect_ratio
+                )
+
+            # Terminal leaf
+            if j is None:
+                if fit is None:
+                    fit, _ = self._fit_cell(x, y0, w0, box)
+
+                self.leaves_[path] = (S, *fit)
+                continue
+
+            # Stage transition
+            left = x[:, j] <= t
+            nl = left.sum()
+
+            next_fine = fine or min(nl, len(rows) - nl) < n1
+
+            for side, mask, edge in (("L", left, 1), ("R", ~left, 0)):
+                child = box.copy()
+                child[edge, j] = t
+
+                key = path + ((S[j], side, t),)
+                stack.append((key, rows[mask], S, child, next_fine))
+
+        return self
+
+    def predict(self, X, alpha=None):
+        check_is_fitted(self, "leaves_")
+        X = check_array(X, dtype=float)
+
+        p = self.n_features_in_
+        alpha = np.zeros(p, dtype=int) if alpha is None else np.asarray(alpha)
+
+        if (X.shape[1] != p or alpha.shape != (p,)
+                or (alpha < 0).any() or (alpha % 1).any()):
+            raise ValueError("Check the feature count and derivative multi-index.")
+
+        out = np.zeros(len(X))
+        order = alpha.sum()
+
+        if order > self.local_degree:
+            return out
+
+        alpha = alpha.astype(np.intp, copy=False)
+
+        for path, (S, c, r, beta) in self.leaves_.items():
+
+            # Derivatives involving eliminated coordinates are zero
+            if alpha[S].sum() != order:
+                continue
+
+            mask = _predict_branch(X, path)
+
+            if not mask.any():
+                continue
+
+            m = self.local_degree
+
+            # Differentiate polynomial coefficients
+            for j in np.repeat(np.arange(S.size), alpha[S]):
+                _, idx, power = self._basis(S.size, m)
+
+                beta = beta[idx[j]] * power[j] / r[j]
+                m -= 1
+
+            # Evaluate the resulting polynomial
+            if not S.size or m == 0:
+                out[mask] = beta[0]
+            else:
+                z = (X[np.ix_(mask, S)] - c) / r
+                poly, _, _ = self._basis(S.size, m)
+
+                out[mask] = poly.transform(z) @ beta
+
+        return out
+
+class LocalSparseForestRegressor(SobolevForestRegressor):
+
+    def support_frequency(self, X):
+        check_is_fitted(self, "estimators_")
+        X = check_array(X, dtype=float)
+
+        if X.shape[1] != self.estimators_[0].n_features_in_:
+            raise ValueError("Wrong number of features.")
+
+        freq = np.zeros(X.shape)
+
+        for tree in self.estimators_:
+            for path, (S, *_) in tree.leaves_.items():
+                freq[np.ix_(_predict_branch(X, path), S)] += 1
+
+        return freq / len(self.estimators_)

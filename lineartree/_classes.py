@@ -381,34 +381,25 @@ class _LinearTree(BaseEstimator):
 
         return split_t, split_col, left_node, right_node
 
-    def _split_cart(self, X, y, weights, features, bins, loss, bounds):
-        if self.criterion != "mse":
-            raise ValueError("cart_splits=True requires criterion='mse'.")
+    @staticmethod
+    def _cart_cut(X, y, weights, features, bins, bounds,
+                  min_leaf, cap, min_gain=0.0):
 
-        no_split = (None, None, None, None)
         n = len(y)
-        if n < max(self._min_samples_split, 2 * self._min_samples_leaf):
-            return no_split
-
         w = np.ones(n) if weights is None else weights
         total_weight = w.sum()
 
-        # Center responses to improve numerical stability.
         r = np.asarray(y, dtype=np.float64).reshape(n, -1)
         r = r - np.average(r, axis=0, weights=w)
 
-        cap = getattr(self, "max_aspect_ratio", None)
-        best_gain, split_col = self.min_score_gain, None
+        best_gain, split_col, split_t = min_gain, None, None
 
         for col in features:
             order = np.argsort(X[:, col])
             q = bins[col]
             k = np.searchsorted(X[order, col], q, side="right")
 
-            valid = (
-                (k >= self._min_samples_leaf)
-                & (n - k >= self._min_samples_leaf)
-            )
+            valid = (k >= min_leaf) & (n - k >= min_leaf)
 
             # Enforce the aspect-ratio cap for both children.
             if cap is not None:
@@ -449,6 +440,25 @@ class _LinearTree(BaseEstimator):
             j = np.argmax(gains)
             if gains[j] > best_gain:
                 best_gain, split_col, split_t = gains[j], col, q[j]
+
+        return split_t, split_col, total_weight
+
+    def _split_cart(self, X, y, weights, features, bins, loss, bounds):
+        if self.criterion != "mse":
+            raise ValueError("cart_splits=True requires criterion='mse'.")
+
+        no_split = (None, None, None, None)
+        n = len(y)
+
+        if n < max(self._min_samples_split, 2 * self._min_samples_leaf):
+            return no_split
+
+        split_t, split_col, total_weight = self._cart_cut(
+            X, y, weights, features, bins, bounds,
+            self._min_samples_leaf,
+            getattr(self, "max_aspect_ratio", None),
+            self.min_score_gain
+        )
 
         if split_col is None:
             return no_split
