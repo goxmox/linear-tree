@@ -1763,7 +1763,7 @@ class LocalSparseTreeRegressor(RegressorMixin, BaseEstimator):
 
     def __init__(self, *, local_degree=2, variant="A",
                  statistic="mean", threshold=0.2,
-                 ridge=1.0, screen_ridge=None, max_aspect_ratio=4,
+                 ridge=1.0, screen_ridge=None, max_aspect_ratio=4, gamma=0.0,
                  coarse_size=0.30, min_samples_leaf=0.025,
                  max_bins=25, max_features=None,
                  bounds=(-1., 1.), random_state=None):
@@ -1774,6 +1774,7 @@ class LocalSparseTreeRegressor(RegressorMixin, BaseEstimator):
         self.threshold = threshold
         self.ridge = ridge
         self.screen_ridge = screen_ridge
+        self.gamma = gamma
         self.max_aspect_ratio = max_aspect_ratio
         self.coarse_size = coarse_size
         self.min_samples_leaf = min_samples_leaf
@@ -1820,7 +1821,31 @@ class LocalSparseTreeRegressor(RegressorMixin, BaseEstimator):
 
         lam = self._penalty[d, m][1 if screen else 0]
 
-        if np.all(lam[1:] > 0):
+        if self.gamma and not screen:
+            scale = r ** (-2 * self.gamma)
+            lam = lam * poly.transform(scale[None, :])[0]
+
+        positive = np.all(lam[1:] > 0)
+
+        if (positive and not screen
+                and len(lam) - 1 > len(y)
+                and np.all(w == 1)):
+
+            M = Z[:, 1:]
+            mu = M.mean(axis=0)
+            yc = y - y.mean()
+
+            U = M - mu
+            B = U / lam[1:]
+
+            G = B @ U.T
+            G.flat[::len(y) + 1] += 1
+
+            b = B.T @ np.linalg.solve(G, yc)
+
+            beta = np.r_[y.mean() - mu @ b, b]
+
+        elif positive:
             ZW = Z.T * w
             G = ZW @ Z
 
@@ -1951,20 +1976,21 @@ class LocalSparseTreeRegressor(RegressorMixin, BaseEstimator):
                         S.size, self.max_features, replace=False
                     )
 
-                bins = {}
-
-                for k in features:
-                    q = np.unique(np.r_[
-                                      np.quantile(x[:, k], probs),
-                                      box[:, k].mean()
-                                  ])
-
-                    bins[k] = q[(box[0, k] < q) & (q < box[1, k])]
-
-                t, j, _ = _LinearTree._cart_cut(
-                    x, y0, w0, features, bins, box,
-                    n2, self.max_aspect_ratio
+                t, j = _fast_cart_cut(
+                    x,
+                    np.argsort(x, axis=0),
+                    features,
+                    w0,
+                    w0 * (y0 - np.average(y0, weights=w0)),
+                    w0.sum(),
+                    box,
+                    probs,
+                    n2,
+                    self.max_aspect_ratio or np.inf,
                 )
+
+                if j == -1:
+                    j = None
 
             if j is None:
                 # Coarse CART exhausted before crossing N1
@@ -2014,15 +2040,10 @@ class LocalSparseTreeRegressor(RegressorMixin, BaseEstimator):
 
         alpha = alpha.astype(np.intp, copy=False)
 
-        for path, (S, c, r, beta) in self.leaves_.items():
+        for mask, (S, c, r, beta) in _leaf_rows(self, X):
 
             # Derivatives involving eliminated coordinates are zero
             if alpha[S].sum() != order:
-                continue
-
-            mask = _predict_branch(X, path)
-
-            if not mask.any():
                 continue
 
             m = self.local_degree
@@ -2061,3 +2082,111 @@ class LocalSparseForestRegressor(SobolevForestRegressor):
                 freq[np.ix_(_predict_branch(X, path), S)] += 1
 
         return freq / len(self.estimators_)
+
+from numba import njit
+
+
+@njit(cache=True, nogil=True)
+def _fast_cart_cut(x, order, features, w, wy, total,
+                   box, probs, leaf, cap):
+
+    n, d = x.shape
+    widths = box[1] - box[0]
+
+    best, t, j = 0., 0., -1
+
+    for col in features:
+        ix = order[:, col]
+        v = x[ix, col]
+        a, b = box[:, col]
+
+        # Quantiles from the already sorted coordinate
+        q = np.empty(len(probs) + 1)
+        q[-1] = (a + b) / 2
+
+        for h, p in enumerate(probs):
+            u = (n - 1) * p
+            k = int(u)
+            f = u - k
+            delta = v[k + 1] - v[k]
+
+            q[h] = (
+                v[k] + f * delta
+                if f < 0.5
+                else v[k + 1] - (1 - f) * delta
+            )
+
+        q.sort()
+
+        # Extreme widths excluding the splitting coordinate
+        lo, hi = np.inf, 0.
+
+        for h in range(d):
+            if h != col:
+                lo = min(lo, widths[h])
+                hi = max(hi, widths[h])
+
+        weights = w[ix]
+        sums = wy[ix]
+
+        wl = np.cumsum(weights)
+        wr = np.cumsum(weights[::-1])
+
+        sl = np.cumsum(sums)
+        sr = np.cumsum(sums[::-1])
+
+        for cut in q:
+            k = np.searchsorted(v, cut, side="right")
+
+            if k < leaf or n - k < leaf or not a < cut < b:
+                continue
+
+            l, r = cut - a, b - cut
+
+            if (max(hi, l) > cap * min(lo, l)
+                    or max(hi, r) > cap * min(lo, r)):
+                continue
+
+            left = wl[k - 1]
+            right = wr[n - k - 1]
+
+            if left <= 0 or right <= 0:
+                continue
+
+            diff = sl[k - 1] / left - sr[n - k - 1] / right
+
+            gain = (left / total) * (right / total) * diff**2
+
+            if gain > best:
+                best, t, j = gain, cut, col
+
+    return t, j
+
+def _leaf_rows(tree, X):
+    splits = {
+        path[:i]: (j, t)
+        for path in tree.leaves_
+        for i, (j, _, t) in enumerate(path)
+    }
+
+    stack = [((), np.arange(len(X)))]
+
+    while stack:
+        path, rows = stack.pop()
+
+        if path in tree.leaves_:
+            yield rows, tree.leaves_[path]
+            continue
+
+        j, t = splits[path]
+        left = X[rows, j] <= t
+
+        if left.any():
+            stack.append((
+                path + ((j, "L", t),), rows[left]
+            ))
+
+        if not left.all():
+            stack.append((
+                path + ((j, "R", t),), rows[~left]
+            ))
