@@ -1763,7 +1763,7 @@ class LocalSparseTreeRegressor(RegressorMixin, BaseEstimator):
 
     def __init__(self, *, local_degree=2, variant="A",
                  statistic="mean", threshold=0.2,
-                 ridge=1.0, max_aspect_ratio=4,
+                 ridge=1.0, screen_ridge=None, max_aspect_ratio=4,
                  coarse_size=0.30, min_samples_leaf=0.025,
                  max_bins=25, max_features=None,
                  bounds=(-1., 1.), random_state=None):
@@ -1773,6 +1773,7 @@ class LocalSparseTreeRegressor(RegressorMixin, BaseEstimator):
         self.statistic = statistic
         self.threshold = threshold
         self.ridge = ridge
+        self.screen_ridge = screen_ridge
         self.max_aspect_ratio = max_aspect_ratio
         self.coarse_size = coarse_size
         self.min_samples_leaf = min_samples_leaf
@@ -1809,13 +1810,28 @@ class LocalSparseTreeRegressor(RegressorMixin, BaseEstimator):
 
         Z = poly.transform((x - c) / r)
 
-        solver = "svd" if self.ridge == 0 else "auto"
+        if d not in self._penalty:
+            degree = poly.powers_.sum(axis=1)
+            self._penalty[d] = self._ridge[:, degree]
 
-        model = Ridge(alpha=self.ridge, solver=solver).fit(
-            Z[:, 1:], y, sample_weight=w
-        )
+        lam = self._penalty[d][1 if screen else 0]
 
-        beta = np.r_[model.intercept_, model.coef_]
+        if np.all(lam[1:] > 0):
+            ZW = Z.T * w
+            G = ZW @ Z
+
+            G.flat[::len(lam) + 1] += lam
+
+            beta = np.linalg.solve(G, ZW @ y)
+
+        else:
+            sw = np.sqrt(w)
+
+            beta = np.linalg.lstsq(
+                np.vstack((sw[:, None] * Z, np.diag(np.sqrt(lam)))),
+                np.r_[sw * y, np.zeros(len(lam))],
+                rcond=None,
+            )[0]
 
         score = None
 
@@ -1842,7 +1858,7 @@ class LocalSparseTreeRegressor(RegressorMixin, BaseEstimator):
 
         lo, hi = self.bounds
 
-        if (self.variant not in ("A", "B")
+        if (self.variant not in ("A", "B", "C")
                 or self.statistic not in ("mean", "mean_square")):
             raise ValueError("Invalid variant or screening statistic.")
 
@@ -1852,8 +1868,19 @@ class LocalSparseTreeRegressor(RegressorMixin, BaseEstimator):
         if lo >= hi or X.min() < lo or X.max() > hi:
             raise ValueError("Training data must lie inside bounds.")
 
-        if min(self.threshold, self.ridge, w.min()) < 0 or w.sum() == 0:
-            raise ValueError("Invalid threshold, ridge or weights.")
+        self._ridge = np.zeros((2, self.local_degree + 1))
+        self._ridge[:, 1:] = self.ridge
+
+        if self.screen_ridge is not None:
+            self._ridge[1, 1:] = self.screen_ridge
+
+        self._penalty = {}
+
+        if not np.isfinite(self._ridge).all() or (self._ridge < 0).any():
+            raise ValueError("Invalid ridge penalties.")
+
+        if min(self.threshold, w.min()) < 0 or w.sum() == 0:
+            raise ValueError("Invalid threshold or weights.")
 
         if self.max_aspect_ratio is not None and self.max_aspect_ratio < 2:
             raise ValueError("Use an aspect ratio >= 2 or None.")
@@ -1873,20 +1900,24 @@ class LocalSparseTreeRegressor(RegressorMixin, BaseEstimator):
             np.array(self.bounds, dtype=float)[:, None], p, axis=1
         )
 
-        screen_fine = self.variant == "B"
+        screen_at = {
+            "A": "coarse",
+            "B": "fine",
+            "C": "screen",
+        }[self.variant]
 
         # Path, observation indices, active coordinates, bounds, stage
-        stack = [((), np.arange(n), np.arange(p), root, False)]
+        stack = [((), np.arange(n), np.arange(p), root, "coarse")]
 
         while stack:
-            path, rows, S, box, fine = stack.pop()
+            path, rows, S, box, stage = stack.pop()
 
             x = X[np.ix_(rows, S)]
             y0, w0 = y[rows], w[rows]
             fit = None
 
             # Screening
-            if fine == screen_fine:
+            if stage == screen_at:
                 fit, score = self._fit_cell(
                     x, y0, w0, box, screen=True
                 )
@@ -1898,6 +1929,11 @@ class LocalSparseTreeRegressor(RegressorMixin, BaseEstimator):
                     S = S[keep]
                     x = x[:, keep]
                     box = box[:, keep]
+                    fit = None
+
+                # Variant C screens exactly once
+                if stage == "screen":
+                    stage = "fine"
                     fit = None
 
             # CART
@@ -1915,9 +1951,9 @@ class LocalSparseTreeRegressor(RegressorMixin, BaseEstimator):
 
                 for k in features:
                     q = np.unique(np.r_[
-                        np.quantile(x[:, k], probs),
-                        box[:, k].mean()
-                    ])
+                                      np.quantile(x[:, k], probs),
+                                      box[:, k].mean()
+                                  ])
 
                     bins[k] = q[(box[0, k] < q) & (q < box[1, k])]
 
@@ -1926,8 +1962,13 @@ class LocalSparseTreeRegressor(RegressorMixin, BaseEstimator):
                     n2, self.max_aspect_ratio
                 )
 
-            # Terminal leaf
             if j is None:
+                # Coarse CART exhausted before crossing N1
+                if self.variant == "C" and stage == "coarse":
+                    stack.append((path, rows, S, box, "screen"))
+                    continue
+
+                # Terminal polynomial estimation
                 if fit is None:
                     fit, _ = self._fit_cell(x, y0, w0, box)
 
@@ -1938,14 +1979,15 @@ class LocalSparseTreeRegressor(RegressorMixin, BaseEstimator):
             left = x[:, j] <= t
             nl = left.sum()
 
-            next_fine = fine or min(nl, len(rows) - nl) < n1
+            if stage == "coarse" and min(nl, len(rows) - nl) < n1:
+                stage = "screen" if self.variant == "C" else "fine"
 
             for side, mask, edge in (("L", left, 1), ("R", ~left, 0)):
                 child = box.copy()
                 child[edge, j] = t
 
                 key = path + ((S[j], side, t),)
-                stack.append((key, rows[mask], S, child, next_fine))
+                stack.append((key, rows[mask], S, child, stage))
 
         return self
 
