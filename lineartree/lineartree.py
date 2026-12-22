@@ -1806,15 +1806,19 @@ class LocalSparseTreeRegressor(RegressorMixin, BaseEstimator):
             beta = np.array([np.average(y, weights=w)])
             return (c, r, beta), np.zeros(d)
 
-        poly, idx, power = self._basis(d, self.local_degree)
+        m = self.local_degree
+
+        if screen and self.variant == "C" and m == 3:
+            m = 2
+
+        poly, idx, power = self._basis(d, m)
 
         Z = poly.transform((x - c) / r)
 
-        if d not in self._penalty:
-            degree = poly.powers_.sum(axis=1)
-            self._penalty[d] = self._ridge[:, degree]
+        if (d, m) not in self._penalty:
+            self._penalty[d, m] = self._ridge[:, poly.powers_.sum(axis=1)]
 
-        lam = self._penalty[d][1 if screen else 0]
+        lam = self._penalty[d, m][1 if screen else 0]
 
         if np.all(lam[1:] > 0):
             ZW = Z.T * w
