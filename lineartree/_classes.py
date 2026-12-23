@@ -1,12 +1,10 @@
 import numbers
-from typing import Iterable, List
-
+from typing import Iterable
 import numpy as np
 import scipy.sparse as sp
 
 from copy import deepcopy
 from joblib import Parallel, effective_n_jobs  # , delayed
-from scipy.special import factorial
 
 from sklearn.dummy import DummyClassifier, DummyRegressor
 from sklearn.tree import DecisionTreeRegressor
@@ -79,10 +77,8 @@ def _partition_columns(columns, n_jobs):
     return n_jobs, columns_per_job
 
 
-def _parallel_binning_fit(split_feat, _self,
-                          X, Z, derivative_basis, y,
-                          weights, support_sample_weight,
-                          bins, parent_loss, beta_parent, derivative_weight, bounds,):
+def _parallel_binning_fit(split_feat, _self, X, y, weights,
+                          support_sample_weight, bins, parent_loss, bounds):
     """Private function to find the best column splittings within a job."""
     n_sample, n_feat = X.shape
     feval_linear = CRITERIA[_self.criterion]
@@ -162,8 +158,6 @@ def _parallel_binning_fit(split_feat, _self,
                 loss_right = feval_linear(model_right, Z_right, y[right],
                                    **largs_right)
                 wloss_right = loss_right * (n_right / n_sample)
-
-                response_gain = parent_loss - wloss_left - wloss_right
             else:
                 if support_sample_weight:
                     model_left.fit(Z_left, y[left],
@@ -184,10 +178,7 @@ def _parallel_binning_fit(split_feat, _self,
                                    weights=weights[right], **largs_right)
                 wloss_right = loss_right * (weights[right].sum() / weights.sum())
 
-                response_gain = parent_loss - wloss_left - wloss_right
-
-            score = response_gain
-            #print(derivative_weight * derivative_gain / score)
+            score = parent_loss - wloss_left - wloss_right
 
             # store if best
             if score > best_gain:
@@ -252,10 +243,9 @@ class _LinearTree(BaseEstimator):
                  min_samples_split, min_samples_leaf, max_bins,
                  min_impurity_decrease, categorical_features,
                  split_features, linear_features, n_jobs,
-                 local_degree: int = 3, derivative_degree: int = 2,
+                 local_degree: int = 3,
                  max_features="sqrt",
                  random_state=None,
-                 derivative_weights: List[float] = [0.0, 1e-5],
     ):
 
         self.base_estimator = base_estimator
@@ -271,21 +261,18 @@ class _LinearTree(BaseEstimator):
         self.n_jobs = n_jobs
 
         self.local_degree = local_degree
-        self.derivative_degree = derivative_degree
         self.max_features = max_features
         self.random_state = random_state
-        self.derivative_weights = derivative_weights
 
     def _parallel_args(self):
         return {}
 
-    def _split(self, X, Z, derivative_basis, y,
+    def _split(self, X, y,
                support_sample_weight,
                weights=None,
                loss=None,
-               beta_parent=None,
                bounds=None,
-    ) -> Iterable:
+               ) -> Iterable:
         """Evaluate optimal splits in a given node (in a specific partition of
         X and y).
 
@@ -345,16 +332,20 @@ class _LinearTree(BaseEstimator):
         n_jobs, split_feat = _partition_columns(node_features, self.n_jobs)
 
         # partition columns splittings between jobs
-        all_results = Parallel(n_jobs=n_jobs, verbose=0,
-                               **self._parallel_args())(
+        all_results = Parallel(
+            n_jobs=n_jobs,
+            verbose=0,
+            **self._parallel_args(),
+        )(
             delayed(_parallel_binning_fit)(
                 feat,
-                self, X, Z, derivative_basis, y,
+                self, X, y,
                 weights, support_sample_weight,
                 [bins[i] for i in feat],
-                loss, beta_parent, self.derivative_weights, bounds
+                loss, bounds,
             )
-            for feat in split_feat)
+            for feat in split_feat
+        )
 
         # extract results from parallel loops
         _scores, split_t, split_col = [], [], []
@@ -494,7 +485,7 @@ class _LinearTree(BaseEstimator):
 
         return split_t, split_col, children[0], children[1]
 
-    def _grow(self, X, Z, derivative_basis, y, weights=None):
+    def _grow(self, X, y, weights=None):
         """Grow and prune a Linear Tree from the training set (X, y).
 
         Parameters
@@ -536,7 +527,7 @@ class _LinearTree(BaseEstimator):
         )
 
         largs = {'classes': None}
-        #model = deepcopy(self.base_estimator)
+
         self._split_estimator = (
             DummyRegressor(strategy="mean")
             if getattr(self, "cart_splits", False)
@@ -570,29 +561,18 @@ class _LinearTree(BaseEstimator):
 
         i = 1
         while len(queue) > 0:
-            masked_derivative_basis = {key: D[mask] for key, D in derivative_basis.items()}
             bounds = self._nodes[queue[-1]].bounds
 
-            if (
-                    getattr(self, "cart_splits", False)
-                    and len(queue[-1]) >= self.max_depth
-            ):
+            if len(queue[-1]) >= self.max_depth:
                 split_col = None
-            elif weights is None:
-                split_t, split_col, left_node, right_node = self._split(
-                    X[mask], Z[mask], masked_derivative_basis, y[mask],
-                    support_sample_weight,
-                    loss=loss, beta_parent=None, bounds=bounds,
-                )
             else:
                 split_t, split_col, left_node, right_node = self._split(
-                    X[mask], Z[mask], masked_derivative_basis, y[mask],
-                    support_sample_weight, weights[mask],
-                    loss=loss, beta_parent=None, bounds=bounds,
+                    X[mask], y[mask], support_sample_weight,
+                    None if weights is None else weights[mask], loss, bounds,
                 )
 
             # no utility in splitting
-            if split_col is None or len(queue[-1]) >= self.max_depth:
+            if split_col is None:
                 if getattr(self, "cart_splits", False):
                     node = self._nodes[queue[-1]]
 
@@ -630,7 +610,6 @@ class _LinearTree(BaseEstimator):
                     ],
                     bounds=left_bounds,
                 )
-                #print(n_left, (model_left.coef_**2).sum()**(1/2))
 
                 self._nodes[queue[-1] + 'R'] = Node(
                     id=i + 1, parent=queue[-1],
@@ -643,7 +622,6 @@ class _LinearTree(BaseEstimator):
                     ],
                     bounds=right_bounds,
                 )
-                #print(n_right, (model_right.coef_ ** 2).sum() ** (1 / 2))
 
                 if hasattr(self, 'classes_'):
                     self._nodes[queue[-1] + 'L'].classes = class_left
@@ -665,7 +643,7 @@ class _LinearTree(BaseEstimator):
 
         return self
 
-    def _fit(self, X, Z, derivative_basis, y, sample_weight=None):
+    def _fit(self, X, y, sample_weight=None):
         """Build a Linear Tree of a linear estimator from the training
         set (X, y).
 
@@ -806,7 +784,7 @@ class _LinearTree(BaseEstimator):
             linear_features = np.setdiff1d(np.arange(n_feat), cat_features)
         self._linear_features = linear_features
 
-        self._grow(X, Z, derivative_basis, y, sample_weight)
+        self._grow(X, y, sample_weight)
 
         normalizer = np.sum(self.feature_importances_)
         if normalizer > 0:

@@ -1,22 +1,24 @@
-from typing import Iterable, List
+from typing import Iterable
+from numbers import Integral
 
 import numpy as np
 
 from sklearn.base import ClassifierMixin, RegressorMixin, BaseEstimator, clone
-from sklearn.linear_model import Ridge
-from sklearn.utils.validation import check_is_fitted, _check_sample_weight, check_X_y, check_array
+from sklearn.utils.validation import (
+    check_is_fitted, _check_sample_weight, check_X_y, check_array
+)
 
 from ._classes import _predict_branch
 from ._classes import _LinearTree, _LinearBoosting, _LinearForest
+
+from ._helpers import (
+    _PolynomialPredictor, _basis, _penalties, _solve_ridge, _fast_cart_cut, _cell_size, _leaf_rows, _fit_polynomial_tree
+)
 
 from scipy.special import factorial
 from sklearn.preprocessing import PolynomialFeatures
 
 from joblib import Parallel, delayed
-
-from math import ceil
-
-
 
 class LinearTreeRegressor(_LinearTree, RegressorMixin):
     """A Linear Tree Regressor.
@@ -137,7 +139,6 @@ class LinearTreeRegressor(_LinearTree, RegressorMixin):
                  min_score_gain=0.0, categorical_features=None,
                  split_features=None, linear_features=None, n_jobs=None,
                  local_degree: int = 3, derivative_degree: int = 2,
-                 derivative_weights: List[float] = [0.0, 0.0],
                  max_features="sqrt",
                  random_state=None,
                  cart_splits=False,
@@ -161,7 +162,6 @@ class LinearTreeRegressor(_LinearTree, RegressorMixin):
         self._polynomial = None
         self.max_features = max_features
         self.random_state = random_state
-        self.derivative_weights = derivative_weights
         self.cart_splits = cart_splits
         self.max_aspect_ratio = max_aspect_ratio
 
@@ -223,17 +223,8 @@ class LinearTreeRegressor(_LinearTree, RegressorMixin):
             raise ValueError("max_aspect_ratio must be at least 2 or None.")
 
         # Convert data (X is required to be 2d and indexable)
-        X, y = self._validate_data(
-            X, y,
-            reset=True,
-            accept_sparse=False,
-            dtype='float64',
-            force_all_finite=True,
-            ensure_2d=True,
-            allow_nd=False,
-            multi_output=True,
-            y_numeric=True,
-        )
+        X, y = check_X_y(X, y, dtype=float, multi_output=True, y_numeric=True)
+
         if sample_weight is not None:
             sample_weight = _check_sample_weight(sample_weight, X)
 
@@ -247,23 +238,8 @@ class LinearTreeRegressor(_LinearTree, RegressorMixin):
             include_bias=not self.base_estimator.fit_intercept,
         )
 
-        # Z = self._polynomial.fit_transform(X)
-        # powers = self._polynomial.powers_
-        #
-        # max_order = min(self.derivative_degree, self.local_degree - 1,)
-        #
-        # orders = powers.sum(axis=1)
-        # alphas = powers[(orders >= 1) & (orders <= max_order)]
-        #
-        # derivative_basis = {}
-        #
-        # for alpha in alphas:
-        #     derivative_basis[tuple(alpha)] = self._derivative_transform(X, alpha)
-        #
-        # self._fit(X, Z, derivative_basis, y, sample_weight)
-
         self._polynomial.fit(X)
-        self._fit(X, None, {}, y, sample_weight)
+        self._fit(X, y, sample_weight)
 
         return self
 
@@ -283,17 +259,10 @@ class LinearTreeRegressor(_LinearTree, RegressorMixin):
         """
         check_is_fitted(self, attributes='_nodes')
 
-        X = self._validate_data(
-            X,
-            reset=False,
-            accept_sparse=False,
-            dtype='float64',
-            force_all_finite=True,
-            ensure_2d=True,
-            allow_nd=False,
-            ensure_min_features=self.n_features_in_,
+        X = check_array(X, dtype=float)
 
-        )
+        if X.shape[1] != self.n_features_in_:
+            raise ValueError("Wrong number of features.")
 
         if alpha is None:
             alpha = (0,) * self.n_features_in_
@@ -305,11 +274,6 @@ class LinearTreeRegressor(_LinearTree, RegressorMixin):
                 f"Derivative order {order} exceeds the fitted maximum "
                 f"{self.derivative_degree}."
             )
-
-        if order == 0:
-            design = self._polynomial.transform(X)
-        else:
-            design = self._derivative_transform(X, np.asarray(alpha))
 
         prediction = np.zeros(len(X))
 
@@ -1680,236 +1644,132 @@ class LinearForestClassifier(_LinearForest, ClassifierMixin):
         return np.log(self.predict_proba(X))
 
 
-def _fit_sobolev_tree(estimator, X, y, sample_weight, n_samples, seed):
-    rows = np.random.default_rng(seed).choice(
-        len(X), size=n_samples, replace=False
-    )
+class PiecewisePolynomialTreeRegressor(_PolynomialPredictor):
+    """CART with a total-degree polynomial in each terminal cell.
 
-    tree = clone(estimator).set_params(random_state=seed)
+    CART uses only weighted squared-error reduction for splits.
+    With rescale_monomials=True the variables are (x-c)/r. False uses x-c.
+    In either basis the intercept is unpenalized by default. A scalar
+    ridge applies to every positive degree. A sequence gives lambda_1, ...,
+    lambda_m. Set ridge_intercept=True to apply lambda_1 to the intercept.
+    For half-widths r and monomial a, gamma multiplies its penalty by
+    prod(r ** (-2 * gamma * a)). The default gamma is zero.
 
-    if hasattr(tree, "n_jobs"):
-        tree.set_params(n_jobs=1)
+    Each leaves_[path] stores (coordinates, center, half_widths, coefficients).
+    min_samples_leaf may be a count or a fraction of the tree sample.
+    """
 
-    weights = None if sample_weight is None else sample_weight[rows]
-
-    return tree.fit(X[rows], y[rows], sample_weight=weights), rows
-
-class SobolevForestRegressor(RegressorMixin, BaseEstimator):
-
-    def __init__(
-        self,
-        estimator,
-        n_estimators=100,
-        max_samples=0.7,
-        n_jobs=-1,
-        random_state=None,
-    ):
-        self.estimator = estimator
-        self.n_estimators = n_estimators
-        self.max_samples = max_samples
-        self.n_jobs = n_jobs
-        self.random_state = random_state
-
-    def fit(self, X, y, sample_weight=None):
-        X = np.asarray(X)
-        y = np.asarray(y)
-
-        if sample_weight is not None:
-            sample_weight = np.asarray(sample_weight)
-
-        n_samples = (
-            int(np.ceil(self.max_samples * len(X)))
-            if isinstance(self.max_samples, float)
-            else self.max_samples
-        )
-
-        self.estimator_seeds_ = np.random.default_rng(
-            self.random_state
-        ).integers(
-            np.iinfo(np.int32).max,
-            size=self.n_estimators,
-        )
-
-        fitted = Parallel(n_jobs=self.n_jobs)(
-            delayed(_fit_sobolev_tree)(
-                self.estimator,
-                X,
-                y,
-                sample_weight,
-                n_samples,
-                seed,
-            )
-            for seed in self.estimator_seeds_
-        )
-
-        self.estimators_, self.estimators_samples_ = map(
-            list,
-            zip(*fitted),
-        )
-
-        return self
-
-    def predict(self, X, alpha=None):
-        check_is_fitted(self, "estimators_")
-
-        prediction = self.estimators_[0].predict(X, alpha=alpha)
-        for tree in self.estimators_[1:]:
-            prediction += tree.predict(X, alpha=alpha)
-
-        prediction /= len(self.estimators_)
-        return prediction
-
-class LocalSparseTreeRegressor(RegressorMixin, BaseEstimator):
-
-    def __init__(self, *, local_degree=2, variant="A",
-                 statistic="mean", threshold=0.2,
-                 ridge=1.0, screen_ridge=None, max_aspect_ratio=4, gamma=0.0,
-                 coarse_size=0.30, min_samples_leaf=0.025,
-                 max_bins=25, max_features=None,
-                 bounds=(-1., 1.), random_state=None):
+    def __init__(self, *, local_degree=3, ridge=1., ridge_intercept=False,
+                 rescale_monomials=True, gamma=0., min_samples_leaf=0.025,
+                 max_aspect_ratio=None, max_depth=20, max_bins=25, max_features=None,
+                 bounds=(0., 1.), random_state=None):
 
         self.local_degree = local_degree
-        self.variant = variant
-        self.statistic = statistic
-        self.threshold = threshold
         self.ridge = ridge
-        self.screen_ridge = screen_ridge
+        self.ridge_intercept = ridge_intercept
+        self.rescale_monomials = rescale_monomials
         self.gamma = gamma
-        self.max_aspect_ratio = max_aspect_ratio
-        self.coarse_size = coarse_size
         self.min_samples_leaf = min_samples_leaf
+        self.max_aspect_ratio = max_aspect_ratio
+        self.max_depth = max_depth
         self.max_bins = max_bins
         self.max_features = max_features
         self.bounds = bounds
         self.random_state = random_state
 
-    def _basis(self, d, m):
-        if (d, m) not in self._bases:
-            poly = PolynomialFeatures(m).fit(np.zeros((1, d)))
-            powers = poly.powers_.T
+    _basis = staticmethod(_basis)
 
-            j, k = np.nonzero(powers)
+    def _schedule(self, ridge, m):
+        if m == 0 and not self.ridge_intercept:
+            return (0.,)
 
-            self._bases[d, m] = (
-                poly,
-                k.reshape(d, -1),
-                powers[j, k].reshape(d, -1)
-            )
+        values = np.asarray(ridge, dtype=float)
 
-        return self._bases[d, m]
+        if values.ndim == 0:
+            values = np.full(max(1, m), values)
 
-    def _fit_cell(self, x, y, w, box, screen=False):
-        d = x.shape[1]
-        c = box.mean(0)
+        if (values.shape != (max(1, m),) or not np.isfinite(values).all()
+                or (values < 0).any()):
+            raise ValueError("Use a nonnegative scalar or one penalty per degree.")
+
+        return (values[0] if self.ridge_intercept else 0., *values[:m])
+
+    def _design(self, x, c, r, m):
+        z = x - c
+
+        if self.rescale_monomials:
+            z /= r
+
+        return _basis(len(c), m)[0].transform(z)
+
+    def _fit_cell(self, x, y, w, box, m, ridge, gamma):
+        c = box.mean(axis=0)
         r = (box[1] - box[0]) / 2
+        d = x.shape[1]
 
-        if not d or self.local_degree == 0:
-            beta = np.array([np.average(y, weights=w)])
-            return (c, r, beta), np.zeros(d)
+        if not d or not m:
+            beta = np.array([w @ y / (w.sum() + ridge[0])])
+            return (c, r, beta), None
 
-        m = self.local_degree
+        Z = self._design(x, c, r, m)
 
-        if screen and self.variant == "C" and m == 3:
-            m = 2
+        lam = _penalties(d, m, ridge)
 
-        poly, idx, power = self._basis(d, m)
-
-        Z = poly.transform((x - c) / r)
-
-        if (d, m) not in self._penalty:
-            self._penalty[d, m] = self._ridge[:, poly.powers_.sum(axis=1)]
-
-        lam = self._penalty[d, m][1 if screen else 0]
-
-        if self.gamma and not screen:
-            scale = r ** (-2 * self.gamma)
-            lam = lam * poly.transform(scale[None, :])[0]
-
-        positive = np.all(lam[1:] > 0)
-
-        if (positive and not screen
-                and len(lam) - 1 > len(y)
-                and np.all(w == 1)):
-
-            M = Z[:, 1:]
-            mu = M.mean(axis=0)
-            yc = y - y.mean()
-
-            U = M - mu
-            B = U / lam[1:]
-
-            G = B @ U.T
-            G.flat[::len(y) + 1] += 1
-
-            b = B.T @ np.linalg.solve(G, yc)
-
-            beta = np.r_[y.mean() - mu @ b, b]
-
-        elif positive:
-            ZW = Z.T * w
-            G = ZW @ Z
-
-            G.flat[::len(lam) + 1] += lam
-
-            beta = np.linalg.solve(G, ZW @ y)
-
-        else:
-            sw = np.sqrt(w)
-
-            beta = np.linalg.lstsq(
-                np.vstack((sw[:, None] * Z, np.diag(np.sqrt(lam)))),
-                np.r_[sw * y, np.zeros(len(lam))],
-                rcond=None,
+        if gamma:
+            lam = lam * _basis(d, m)[0].transform(
+                (r ** (-2 * gamma))[None, :]
             )[0]
 
-        score = None
+        return (c, r, _solve_ridge(Z, y, w, lam)), Z
 
-        if screen:
-            D = beta[idx] * power / r[:, None]
-            G = Z[:, :D.shape[1]] @ D.T
+    def _cut(self, x, y, w, box, depth):
+        n, d = x.shape
 
-            if self.statistic == "mean_square":
-                G **= 2
+        if (not d or n < 2 * self._leaf_size
+                or self.max_depth is not None and depth >= self.max_depth):
+            return None
 
-            score = np.average(G, axis=0, weights=w)
+        features = np.arange(d)
 
-        return (c, r, beta), score
+        if self.max_features is not None and self.max_features < d:
+            features = self._rng.choice(
+                d, self.max_features, replace=False
+            )
+
+        t, j = _fast_cart_cut(
+            x, np.argsort(x, axis=0), features, w,
+            w * (y - np.average(y, weights=w)), w.sum(),
+            box, self._probs, self._leaf_size,
+            self.max_aspect_ratio or np.inf,
+        )
+
+        return None if j == -1 else (j, t, x[:, j] <= t)
+
+    def _initialize(self, n):
+        self._leaf_size = _cell_size(self.min_samples_leaf, n)
+        self._ridge = self._schedule(self.ridge, self.local_degree)
+        self._rng = np.random.default_rng(self.random_state)
+        self._probs = np.linspace(0, 1, self.max_bins)[1:-1]
+
+    def _partition(self, path, cols, box, x, y, w, state):
+        return cols, box, self._cut(x, y, w, box, len(path)), None, None
 
     def fit(self, X, y, sample_weight=None):
         X, y = check_X_y(X, y, dtype=float, y_numeric=True)
+
         w = _check_sample_weight(sample_weight, X)
+
         n, p = X.shape
-
-        n1, n2 = (
-            ceil(n * v) if 0 < v < 1 else v
-            for v in (self.coarse_size, self.min_samples_leaf)
-        )
-
         lo, hi = self.bounds
 
-        if (self.variant not in ("A", "B", "C")
-                or self.statistic not in ("mean", "mean_square")):
-            raise ValueError("Invalid variant or screening statistic.")
-
-        if not 1 <= n2 <= n1 <= n or self.local_degree < 0:
-            raise ValueError("Require 1 <= N2 <= N1 <= n and degree >= 0.")
-
-        if lo >= hi or X.min() < lo or X.max() > hi:
+        if not lo < hi or X.min() < lo or X.max() > hi:
             raise ValueError("Training data must lie inside bounds.")
 
-        self._ridge = np.zeros((2, self.local_degree + 1))
-        self._ridge[:, 1:] = self.ridge
+        if (w < 0).any() or w.sum() == 0:
+            raise ValueError("Weights must be nonnegative with positive total.")
 
-        if self.screen_ridge is not None:
-            self._ridge[1, 1:] = self.screen_ridge
-
-        self._penalty = {}
-
-        if not np.isfinite(self._ridge).all() or (self._ridge < 0).any():
-            raise ValueError("Invalid ridge penalties.")
-
-        if min(self.threshold, w.min()) < 0 or w.sum() == 0:
-            raise ValueError("Invalid threshold or weights.")
+        if not isinstance(self.local_degree, Integral) or self.local_degree < 0:
+            raise ValueError("local_degree must be a nonnegative integer.")
 
         if self.max_aspect_ratio is not None and self.max_aspect_ratio < 2:
             raise ValueError("Use an aspect ratio >= 2 or None.")
@@ -1919,274 +1779,282 @@ class LocalSparseTreeRegressor(RegressorMixin, BaseEstimator):
         ):
             raise ValueError("Invalid bin or feature count.")
 
-        self.n_features_in_ = p
-        self.leaves_, self.screens_, self._bases = {}, {}, {}
+        if self.max_depth is not None and self.max_depth < 0:
+            raise ValueError("max_depth must be nonnegative or None.")
 
-        rng = np.random.default_rng(self.random_state)
-        probs = np.linspace(0, 1, self.max_bins)[1:-1]
+        state = self._initialize(n)
+
+        self.n_features_in_ = p
+        self.leaves_, self.splits_, self.leaf_counts_ = {}, {}, {}
 
         root = np.repeat(
             np.array(self.bounds, dtype=float)[:, None], p, axis=1
         )
 
-        screen_at = {
-            "A": "coarse",
-            "B": "fine",
-            "C": "screen",
-        }[self.variant]
-
-        # Path, observation indices, active coordinates, bounds, stage
-        stack = [((), np.arange(n), np.arange(p), root, "coarse")]
+        stack = [((), np.arange(n), np.arange(p), root, state)]
 
         while stack:
-            path, rows, S, box, stage = stack.pop()
+            path, rows, cols, box, state = stack.pop()
 
-            x = X[np.ix_(rows, S)]
+            x = X[rows] if len(cols) == p else X[np.ix_(rows, cols)]
             y0, w0 = y[rows], w[rows]
-            fit = None
 
-            # Screening
-            if stage == screen_at:
-                fit, score = self._fit_cell(
-                    x, y0, w0, box, screen=True
-                )
+            cols, box, cut, state, fit = self._partition(
+                path, cols, box, x, y0, w0, state
+            )
 
-                self.screens_[path] = S, score
-                keep = np.abs(score) >= self.threshold
+            if cut is None:
+                if fit is None:
+                    if len(cols) != x.shape[1]:
+                        x = X[np.ix_(rows, cols)]
 
-                if not keep.all():
-                    S = S[keep]
-                    x = x[:, keep]
-                    box = box[:, keep]
-                    fit = None
-
-                # Variant C screens exactly once
-                if stage == "screen":
-                    stage = "fine"
-                    fit = None
-
-            # CART
-            j = None
-
-            if S.size and len(rows) >= 2 * n2:
-                features = np.arange(S.size)
-
-                if self.max_features is not None and self.max_features < S.size:
-                    features = rng.choice(
-                        S.size, self.max_features, replace=False
+                    fit, _ = self._fit_cell(
+                        x, y0, w0, box, self.local_degree,
+                        self._ridge, self.gamma
                     )
 
-                t, j = _fast_cart_cut(
-                    x,
-                    np.argsort(x, axis=0),
-                    features,
-                    w0,
-                    w0 * (y0 - np.average(y0, weights=w0)),
-                    w0.sum(),
-                    box,
-                    probs,
-                    n2,
-                    self.max_aspect_ratio or np.inf,
-                )
-
-                if j == -1:
-                    j = None
-
-            if j is None:
-                # Coarse CART exhausted before crossing N1
-                if self.variant == "C" and stage == "coarse":
-                    stack.append((path, rows, S, box, "screen"))
-                    continue
-
-                # Terminal polynomial estimation
-                if fit is None:
-                    fit, _ = self._fit_cell(x, y0, w0, box)
-
-                self.leaves_[path] = (S, *fit)
+                self.leaves_[path] = (cols, *fit)
+                self.leaf_counts_[path] = len(rows)
                 continue
 
-            # Stage transition
-            left = x[:, j] <= t
-            nl = left.sum()
+            j, t, left = cut
 
-            if stage == "coarse" and min(nl, len(rows) - nl) < n1:
-                stage = "screen" if self.variant == "C" else "fine"
+            self.splits_[path] = cols[j], t
 
             for side, mask, edge in (("L", left, 1), ("R", ~left, 0)):
                 child = box.copy()
                 child[edge, j] = t
 
-                key = path + ((S[j], side, t),)
-                stack.append((key, rows[mask], S, child, stage))
+                key = path + ((cols[j], side, t),)
+
+                stack.append((key, rows[mask], cols, child, state))
 
         return self
 
-    def predict(self, X, alpha=None):
-        check_is_fitted(self, "leaves_")
-        X = check_array(X, dtype=float)
+    def _predict_into(self, X, groups, out):
+        m = self.local_degree
+        pos = np.empty(self.n_features_in_, dtype=np.intp)
 
-        p = self.n_features_in_
-        alpha = np.zeros(p, dtype=int) if alpha is None else np.asarray(alpha)
+        for rows, (cols, c, r, beta) in _leaf_rows(self, X):
+            d = len(cols)
 
-        if (X.shape[1] != p or alpha.shape != (p,)
-                or (alpha < 0).any() or (alpha % 1).any()):
-            raise ValueError("Check the feature count and derivative multi-index.")
+            if not d or not m:
+                targets, axes = groups[0]
 
-        out = np.zeros(len(X))
-        order = alpha.sum()
+                if axes.shape[1] == 0:
+                    out[np.ix_(rows, targets)] += beta[0]
 
-        if order > self.local_degree:
-            return out
-
-        alpha = alpha.astype(np.intp, copy=False)
-
-        for mask, (S, c, r, beta) in _leaf_rows(self, X):
-
-            # Derivatives involving eliminated coordinates are zero
-            if alpha[S].sum() != order:
                 continue
 
-            m = self.local_degree
+            pos.fill(-1)
+            pos[cols] = np.arange(d)
 
-            # Differentiate polynomial coefficients
-            for j in np.repeat(np.arange(S.size), alpha[S]):
-                _, idx, power = self._basis(S.size, m)
+            Z = None
 
-                beta = beta[idx[j]] * power[j] / r[j]
-                m -= 1
+            for targets, axes in groups:
+                local = pos[axes]
+                keep = (local >= 0).all(axis=1)
 
-            # Evaluate the resulting polynomial
-            if not S.size or m == 0:
-                out[mask] = beta[0]
-            else:
-                z = (X[np.ix_(mask, S)] - c) / r
-                poly, _, _ = self._basis(S.size, m)
+                if not keep.any():
+                    continue
 
-                out[mask] = poly.transform(z) @ beta
+                B = beta[None, :]
 
-        return out
+                for k, j in enumerate(local[keep].T):
+                    _, idx, power = _basis(d, m - k)
 
-class LocalSparseForestRegressor(SobolevForestRegressor):
+                    B = np.take_along_axis(
+                        B, idx[j], axis=1
+                    ) * power[j]
+
+                    if self.rescale_monomials:
+                        B /= r[j, None]
+
+                if Z is None:
+                    Z = self._design(
+                        X[np.ix_(rows, cols)], c, r,
+                        m - axes.shape[1]
+                    )
+
+                out[np.ix_(rows, targets[keep])] += (
+                    Z[:, :B.shape[1]] @ B.T
+                )
+
+
+class PiecewisePolynomialForestRegressor(_PolynomialPredictor):
+    """Average ordinary CART polynomial trees fitted to subsamples without replacement."""
+
+    _tree_class = PiecewisePolynomialTreeRegressor
+
+    def __init__(self, estimator=None, *, n_estimators=100, max_samples=0.7,
+                 n_jobs=-1, random_state=None):
+
+        self.estimator = self._tree_class() if estimator is None else estimator
+        self.n_estimators = n_estimators
+        self.max_samples = max_samples
+        self.n_jobs = n_jobs
+        self.random_state = random_state
+
+    def fit(self, X, y, sample_weight=None):
+        X, y = check_X_y(X, y, dtype=float, y_numeric=True)
+
+        if sample_weight is not None:
+            sample_weight = _check_sample_weight(sample_weight, X)
+
+        if self.n_estimators < 1:
+            raise ValueError("A forest needs at least one tree.")
+
+        size = _cell_size(self.max_samples, len(X))
+
+        seeds = np.random.default_rng(self.random_state).integers(
+            np.iinfo(np.int32).max,
+            size=self.n_estimators,
+        )
+
+        fitted = Parallel(n_jobs=self.n_jobs)(
+            delayed(_fit_polynomial_tree)(
+                self.estimator, X, y, sample_weight, size, s
+            )
+            for s in seeds
+        )
+
+        self.estimators_, self.estimators_samples_ = map(
+            list, zip(*fitted)
+        )
+
+        self.estimator_seeds_ = seeds
+        self.n_features_in_ = X.shape[1]
+
+        return self
+
+
+class LocalSparseTreeRegressor(PiecewisePolynomialTreeRegressor):
+    """Grow coarse CART cells, screen each once, then continue CART on retained features."""
+
+    def __init__(self, *, local_degree=2, statistic="mean",
+                 threshold=0.2, ridge=1., screen_ridge=None, ridge_intercept=False,
+                 rescale_monomials=True, gamma=0., coarse_size=0.30,
+                 min_samples_leaf=0.025, max_aspect_ratio=4, max_depth=None,
+                 max_bins=25, max_features=None, bounds=(-1., 1.), random_state=None):
+
+        super().__init__(
+            local_degree=local_degree, ridge=ridge, ridge_intercept=ridge_intercept,
+            rescale_monomials=rescale_monomials, gamma=gamma,
+            min_samples_leaf=min_samples_leaf, max_aspect_ratio=max_aspect_ratio,
+            max_depth=max_depth, max_bins=max_bins, max_features=max_features,
+            bounds=bounds, random_state=random_state,
+        )
+
+        self.statistic = statistic
+        self.threshold = threshold
+        self.screen_ridge = screen_ridge
+        self.coarse_size = coarse_size
+
+    def _initialize(self, n):
+        super()._initialize(n)
+
+        self._coarse_size = _cell_size(self.coarse_size, n)
+
+        if self._coarse_size < self._leaf_size:
+            raise ValueError("coarse_size must be at least min_samples_leaf.")
+
+        if self.statistic not in ("mean", "mean_square") or self.threshold < 0:
+            raise ValueError("Invalid screening statistic or threshold.")
+
+        m = 2 if self.local_degree == 3 else self.local_degree
+
+        ridge = self.screen_ridge
+
+        if ridge is None:
+            self._screen_ridge = self._ridge[:m + 1]
+        else:
+            if m < self.local_degree and np.shape(ridge) == (self.local_degree,):
+                ridge = ridge[:m]
+
+            self._screen_ridge = self._schedule(ridge, m)
+
+        self.screens_ = {}
+
+        return "coarse"
+
+    def _screen(self, x, y, w, box):
+        m = len(self._screen_ridge) - 1
+
+        fit, Z = self._fit_cell(x, y, w, box, m, self._screen_ridge, 0.)
+
+        if Z is None:
+            return fit, np.zeros(x.shape[1])
+
+        _, r, beta = fit
+        _, idx, power = _basis(x.shape[1], m)
+
+        D = beta[idx] * power
+
+        if self.rescale_monomials:
+            D /= r[:, None]
+
+        G = Z[:, :D.shape[1]] @ D.T
+
+        if self.statistic == "mean_square":
+            G **= 2
+
+        return fit, np.average(G, axis=0, weights=w)
+
+    def _partition(self, path, cols, box, x, y, w, state):
+        # Coarse partitioning
+        if state == "coarse":
+            cut = self._cut(x, y, w, box, len(path))
+
+            if cut is not None:
+                left = cut[2].sum()
+
+                if min(left, len(y) - left) < self._coarse_size:
+                    state = "screen"
+
+                return cols, box, cut, state, None
+
+            state = "screen"
+
+        # One-time screening
+        fit = None
+
+        if state == "screen":
+            fit, score = self._screen(x, y, w, box)
+
+            self.screens_[path] = cols, score
+
+            keep = np.abs(score) >= self.threshold
+
+            if not keep.all():
+                cols, box, x = cols[keep], box[:, keep], x[:, keep]
+                fit = None
+
+            elif self.gamma or self._screen_ridge != self._ridge:
+                fit = None
+
+        # Fine partitioning
+        cut = self._cut(x, y, w, box, len(path))
+
+        return cols, box, cut, "fine", fit
+
+
+class LocalSparseForestRegressor(PiecewisePolynomialForestRegressor):
+    """Average locally screened trees and report selection frequencies."""
+
+    _tree_class = LocalSparseTreeRegressor
 
     def support_frequency(self, X):
         check_is_fitted(self, "estimators_")
+
         X = check_array(X, dtype=float)
 
-        if X.shape[1] != self.estimators_[0].n_features_in_:
+        if X.shape[1] != self.n_features_in_:
             raise ValueError("Wrong number of features.")
 
         freq = np.zeros(X.shape)
 
         for tree in self.estimators_:
-            for path, (S, *_) in tree.leaves_.items():
-                freq[np.ix_(_predict_branch(X, path), S)] += 1
+            for rows, (cols, *_) in _leaf_rows(tree, X):
+                freq[np.ix_(rows, cols)] += 1
 
         return freq / len(self.estimators_)
-
-from numba import njit
-
-
-@njit(cache=True, nogil=True)
-def _fast_cart_cut(x, order, features, w, wy, total,
-                   box, probs, leaf, cap):
-
-    n, d = x.shape
-    widths = box[1] - box[0]
-
-    best, t, j = 0., 0., -1
-
-    for col in features:
-        ix = order[:, col]
-        v = x[ix, col]
-        a, b = box[:, col]
-
-        # Quantiles from the already sorted coordinate
-        q = np.empty(len(probs) + 1)
-        q[-1] = (a + b) / 2
-
-        for h, p in enumerate(probs):
-            u = (n - 1) * p
-            k = int(u)
-            f = u - k
-            delta = v[k + 1] - v[k]
-
-            q[h] = (
-                v[k] + f * delta
-                if f < 0.5
-                else v[k + 1] - (1 - f) * delta
-            )
-
-        q.sort()
-
-        # Extreme widths excluding the splitting coordinate
-        lo, hi = np.inf, 0.
-
-        for h in range(d):
-            if h != col:
-                lo = min(lo, widths[h])
-                hi = max(hi, widths[h])
-
-        weights = w[ix]
-        sums = wy[ix]
-
-        wl = np.cumsum(weights)
-        wr = np.cumsum(weights[::-1])
-
-        sl = np.cumsum(sums)
-        sr = np.cumsum(sums[::-1])
-
-        for cut in q:
-            k = np.searchsorted(v, cut, side="right")
-
-            if k < leaf or n - k < leaf or not a < cut < b:
-                continue
-
-            l, r = cut - a, b - cut
-
-            if (max(hi, l) > cap * min(lo, l)
-                    or max(hi, r) > cap * min(lo, r)):
-                continue
-
-            left = wl[k - 1]
-            right = wr[n - k - 1]
-
-            if left <= 0 or right <= 0:
-                continue
-
-            diff = sl[k - 1] / left - sr[n - k - 1] / right
-
-            gain = (left / total) * (right / total) * diff**2
-
-            if gain > best:
-                best, t, j = gain, cut, col
-
-    return t, j
-
-def _leaf_rows(tree, X):
-    splits = {
-        path[:i]: (j, t)
-        for path in tree.leaves_
-        for i, (j, _, t) in enumerate(path)
-    }
-
-    stack = [((), np.arange(len(X)))]
-
-    while stack:
-        path, rows = stack.pop()
-
-        if path in tree.leaves_:
-            yield rows, tree.leaves_[path]
-            continue
-
-        j, t = splits[path]
-        left = X[rows, j] <= t
-
-        if left.any():
-            stack.append((
-                path + ((j, "L", t),), rows[left]
-            ))
-
-        if not left.all():
-            stack.append((
-                path + ((j, "R", t),), rows[~left]
-            ))
