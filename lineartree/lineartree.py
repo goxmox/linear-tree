@@ -2,6 +2,7 @@ from typing import Iterable
 from numbers import Integral
 
 import numpy as np
+from math import comb
 
 from sklearn.base import ClassifierMixin, RegressorMixin, BaseEstimator, clone
 from sklearn.utils.validation import (
@@ -12,7 +13,8 @@ from ._classes import _predict_branch
 from ._classes import _LinearTree, _LinearBoosting, _LinearForest
 
 from ._helpers import (
-    _PolynomialPredictor, _basis, _penalties, _solve_ridge, _fast_cart_cut, _cell_size, _leaf_rows, _fit_polynomial_tree
+    _PolynomialPredictor, _basis, _penalties, _solve_ridge,
+    _fast_cart_cut, _cell_size, _leaf_rows, _fit_polynomial_tree, _active_terms
 )
 
 from scipy.special import factorial
@@ -1649,9 +1651,14 @@ class PiecewisePolynomialTreeRegressor(_PolynomialPredictor):
 
     CART uses only weighted squared-error reduction for splits.
     With rescale_monomials=True the variables are (x-c)/r. False uses x-c.
-    In either basis the intercept is unpenalized by default. A scalar
-    ridge applies to every positive degree. A sequence gives lambda_1, ...,
-    lambda_m. Set ridge_intercept=True to apply lambda_1 to the intercept.
+    In either basis the intercept is unpenalized by default.
+    Ridge specifies a common penalty or one penalty per positive degree.
+    separate_ridge specifies one penalty per nonconstant monomial,
+    following PolynomialFeatures ordering. Exactly one must be supplied.
+
+    ridge_intercept specifies an independent intercept penalty.
+    None leaves the intercept unpenalized.
+
     For half-widths r and monomial a, gamma multiplies its penalty by
     prod(r ** (-2 * gamma * a)). The default gamma is zero.
 
@@ -1659,13 +1666,15 @@ class PiecewisePolynomialTreeRegressor(_PolynomialPredictor):
     min_samples_leaf may be a count or a fraction of the tree sample.
     """
 
-    def __init__(self, *, local_degree=3, ridge=1., ridge_intercept=False,
-                 rescale_monomials=True, gamma=0., min_samples_leaf=0.025,
-                 max_aspect_ratio=None, max_depth=20, max_bins=25, max_features=None,
+    def __init__(self, *, local_degree=3, ridge=1., separate_ridge=None,
+                 ridge_intercept=None, rescale_monomials=True, gamma=0.,
+                 min_samples_leaf=0.025, max_aspect_ratio=None,
+                 max_depth=20, max_bins=25, max_features=None,
                  bounds=(0., 1.), random_state=None):
 
         self.local_degree = local_degree
         self.ridge = ridge
+        self.separate_ridge = separate_ridge
         self.ridge_intercept = ridge_intercept
         self.rescale_monomials = rescale_monomials
         self.gamma = gamma
@@ -1679,20 +1688,54 @@ class PiecewisePolynomialTreeRegressor(_PolynomialPredictor):
 
     _basis = staticmethod(_basis)
 
-    def _schedule(self, ridge, m):
-        if m == 0 and not self.ridge_intercept:
-            return (0.,)
+    def _schedule(self, ridge, m, separate_ridge=None):
+        if (ridge is None) == (separate_ridge is None):
+            raise ValueError("Set exactly one of ridge and separate_ridge.")
 
-        values = np.asarray(ridge, dtype=float)
+        intercept = self.ridge_intercept
 
-        if values.ndim == 0:
-            values = np.full(max(1, m), values)
+        if isinstance(intercept, (bool, np.bool_)) or np.ndim(intercept):
+            raise ValueError("Use ridge_intercept=None or a nonnegative number.")
 
-        if (values.shape != (max(1, m),) or not np.isfinite(values).all()
-                or (values < 0).any()):
-            raise ValueError("Use a nonnegative scalar or one penalty per degree.")
+        p = self.n_features_in_
+        separate = separate_ridge is not None
+        size = comb(p + m, m) - 1 if separate else m
 
-        return (values[0] if self.ridge_intercept else 0., *values[:m])
+        values = np.asarray(separate_ridge if separate else ridge, dtype=float)
+        lam0 = 0. if intercept is None else float(intercept)
+
+        if (not np.isfinite(lam0) or lam0 < 0
+                or not np.isfinite(values).all() or (values < 0).any()):
+            raise ValueError("Ridge penalties must be finite and nonnegative.")
+
+        if not separate and values.ndim == 0:
+            values = np.full(m, values.item())
+
+        if values.shape != (size,):
+            name = "separate_ridge" if separate else "ridge"
+            raise ValueError(f"Expected {size} penalties in {name}.")
+
+        if separate:
+            return np.r_[lam0, values]
+
+        return _penalties(p, m, (lam0, *values))
+
+    def _leaf_penalties(self, cols, r):
+        m = self.local_degree
+
+        if not len(cols) or not m:
+            return self._ridge[:1]
+
+        lam = self._ridge
+
+        if len(cols) < self.n_features_in_:
+            lam = lam[_active_terms(self.n_features_in_, m, tuple(cols))]
+
+        if self.gamma:
+            scale = r ** (-2 * self.gamma)
+            lam = lam * _basis(len(cols), m)[0].transform(scale[None, :])[0]
+
+        return lam
 
     def _design(self, x, c, r, m):
         z = x - c
@@ -1702,23 +1745,18 @@ class PiecewisePolynomialTreeRegressor(_PolynomialPredictor):
 
         return _basis(len(c), m)[0].transform(z)
 
-    def _fit_cell(self, x, y, w, box, m, ridge, gamma):
+    def _fit_cell(self, x, y, w, box, m, lam=None, *, cols=None):
         c = box.mean(axis=0)
         r = (box[1] - box[0]) / 2
-        d = x.shape[1]
 
-        if not d or not m:
-            beta = np.array([w @ y / (w.sum() + ridge[0])])
+        if lam is None:
+            lam = self._leaf_penalties(cols, r)
+
+        if not x.shape[1] or not m:
+            beta = np.array([w @ y / (w.sum() + lam[0])])
             return (c, r, beta), None
 
         Z = self._design(x, c, r, m)
-
-        lam = _penalties(d, m, ridge)
-
-        if gamma:
-            lam = lam * _basis(d, m)[0].transform(
-                (r ** (-2 * gamma))[None, :]
-            )[0]
 
         return (c, r, _solve_ridge(Z, y, w, lam)), Z
 
@@ -1747,7 +1785,9 @@ class PiecewisePolynomialTreeRegressor(_PolynomialPredictor):
 
     def _initialize(self, n):
         self._leaf_size = _cell_size(self.min_samples_leaf, n)
-        self._ridge = self._schedule(self.ridge, self.local_degree)
+        self._ridge = self._schedule(
+            self.ridge, self.local_degree, self.separate_ridge
+        )
         self._rng = np.random.default_rng(self.random_state)
         self._probs = np.linspace(0, 1, self.max_bins)[1:-1]
 
@@ -1782,9 +1822,8 @@ class PiecewisePolynomialTreeRegressor(_PolynomialPredictor):
         if self.max_depth is not None and self.max_depth < 0:
             raise ValueError("max_depth must be nonnegative or None.")
 
-        state = self._initialize(n)
-
         self.n_features_in_ = p
+        state = self._initialize(n)
         self.leaves_, self.splits_, self.leaf_counts_ = {}, {}, {}
 
         root = np.repeat(
@@ -1809,8 +1848,7 @@ class PiecewisePolynomialTreeRegressor(_PolynomialPredictor):
                         x = X[np.ix_(rows, cols)]
 
                     fit, _ = self._fit_cell(
-                        x, y0, w0, box, self.local_degree,
-                        self._ridge, self.gamma
+                        x, y0, w0, box, self.local_degree, cols=cols
                     )
 
                 self.leaves_[path] = (cols, *fit)
@@ -1932,17 +1970,27 @@ class LocalSparseTreeRegressor(PiecewisePolynomialTreeRegressor):
     """Grow coarse CART cells, screen each once, then continue CART on retained features."""
 
     def __init__(self, *, local_degree=2, statistic="mean",
-                 threshold=0.2, ridge=1., screen_ridge=None, ridge_intercept=False,
+                 threshold=0.2, ridge=1., separate_ridge=None,
+                 screen_ridge=None, ridge_intercept=None,
                  rescale_monomials=True, gamma=0., coarse_size=0.30,
-                 min_samples_leaf=0.025, max_aspect_ratio=4, max_depth=None,
-                 max_bins=25, max_features=None, bounds=(-1., 1.), random_state=None):
+                 min_samples_leaf=0.025, max_aspect_ratio=4,
+                 max_depth=None, max_bins=25, max_features=None,
+                 bounds=(-1., 1.), random_state=None):
 
         super().__init__(
-            local_degree=local_degree, ridge=ridge, ridge_intercept=ridge_intercept,
-            rescale_monomials=rescale_monomials, gamma=gamma,
-            min_samples_leaf=min_samples_leaf, max_aspect_ratio=max_aspect_ratio,
-            max_depth=max_depth, max_bins=max_bins, max_features=max_features,
-            bounds=bounds, random_state=random_state,
+            local_degree=local_degree,
+            ridge=ridge,
+            separate_ridge=separate_ridge,
+            ridge_intercept=ridge_intercept,
+            rescale_monomials=rescale_monomials,
+            gamma=gamma,
+            min_samples_leaf=min_samples_leaf,
+            max_aspect_ratio=max_aspect_ratio,
+            max_depth=max_depth,
+            max_bins=max_bins,
+            max_features=max_features,
+            bounds=bounds,
+            random_state=random_state,
         )
 
         self.statistic = statistic
@@ -1961,26 +2009,24 @@ class LocalSparseTreeRegressor(PiecewisePolynomialTreeRegressor):
         if self.statistic not in ("mean", "mean_square") or self.threshold < 0:
             raise ValueError("Invalid screening statistic or threshold.")
 
-        m = 2 if self.local_degree == 3 else self.local_degree
-
+        self._screen_degree = m = 2 if self.local_degree == 3 else self.local_degree
         ridge = self.screen_ridge
 
         if ridge is None:
-            self._screen_ridge = self._ridge[:m + 1]
+            p = self.n_features_in_
+            self._screen_ridge = self._ridge[:comb(p + m, m)]
         else:
             if m < self.local_degree and np.shape(ridge) == (self.local_degree,):
                 ridge = ridge[:m]
 
             self._screen_ridge = self._schedule(ridge, m)
 
-        self.screens_ = {}
-
         return "coarse"
 
     def _screen(self, x, y, w, box):
-        m = len(self._screen_ridge) - 1
+        m = self._screen_degree
 
-        fit, Z = self._fit_cell(x, y, w, box, m, self._screen_ridge, 0.)
+        fit, Z = self._fit_cell(x, y, w, box, m, self._screen_ridge)
 
         if Z is None:
             return fit, np.zeros(x.shape[1])
@@ -2029,7 +2075,7 @@ class LocalSparseTreeRegressor(PiecewisePolynomialTreeRegressor):
                 cols, box, x = cols[keep], box[:, keep], x[:, keep]
                 fit = None
 
-            elif self.gamma or self._screen_ridge != self._ridge:
+            elif self.gamma or not np.array_equal(self._screen_ridge, self._ridge):
                 fit = None
 
         # Fine partitioning

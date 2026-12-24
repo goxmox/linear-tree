@@ -38,6 +38,14 @@ def _penalties(d, m, ridge):
     powers = _basis(d, m)[0].powers_
     return np.asarray(ridge)[powers.sum(axis=1)]
 
+@lru_cache(maxsize=256)
+def _active_terms(p, m, cols):
+    """Return coefficient indices involving only retained variables."""
+    keep = np.zeros((1, p))
+    keep[0, list(cols)] = 1.
+
+    return np.flatnonzero(_basis(p, m)[0].transform(keep)[0])
+
 @njit(cache=True, nogil=True)
 def _fast_cart_cut(x, order, features, w, wy, total,
                    box, probs, leaf, cap):
